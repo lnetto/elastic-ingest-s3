@@ -97,6 +97,8 @@ s3 =
   addressing_style = path
 ```
 
+* **AWS CLI and `.txt` files:** add `--no-guess-mime-type` (or `--content-type application/octet-stream`). The CLI
+  sends `Content-Type: text/plain` for `.txt`, and Elasticsearch refuses that type on every endpoint (406).
 * **rclone:** `--s3-force-path-style --s3-no-check-bucket --s3-no-head` (provider `Other`).
 * **Fluent Bit (`s3` output):** leave `compression` unset; compress the file instead. `Content-Encoding: gzip`
   is decoded by Elasticsearch before the plugin sees the body, which breaks the signature.
@@ -120,6 +122,7 @@ FROM logs-* | WHERE event.module == "s3"
 |---|---|
 | 403 `InvalidAccessKeyId` / `SignatureDoesNotMatch` | access key not in `s3.access_keys`, wrong secret, or a proxy changed `Host` without `X-Forwarded-Host` |
 | 400 `XAmzContentSHA256Mismatch` | the client sent `Content-Encoding: gzip` |
+| 406 `Not Acceptable` | the client sent `Content-Type: text/plain` (AWS CLI with a `.txt` file): add `--no-guess-mime-type` |
 | 403 `RequestTimeTooSkewed` | the sender's clock is more than 15 minutes off |
 | 404 `NoSuchBucket` | bucket not in `s3.buckets` |
 | 503 `SlowDown` | Elasticsearch is busy, or the API key can't write the target; the client retries |

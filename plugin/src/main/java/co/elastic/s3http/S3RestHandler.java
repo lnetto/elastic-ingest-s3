@@ -50,16 +50,18 @@ final class S3RestHandler implements RestHandler {
     }
 
     /**
-     * One route per key depth and method: ES path patterns match a single segment per wildcard. The first
-     * segment is named {index} because Elasticsearch's own /{index}/... routes share that trie node, and
-     * literal segments (/_doc, /_mapping, ...) always win over these wildcards.
+     * One route per key depth and method: ES path patterns match a single segment per wildcard. A wildcard must
+     * have the same name as Elasticsearch's own at the same trie node, or the node won't start: the bucket is
+     * {index} (/{index}/...), and the first key segment {_slice} (9.6.0's /{index}/{_slice}/_doc/{id} and friends).
+     * Literal segments (/_doc, /_mapping, ...) always win over these wildcards. The handler parses the raw path,
+     * so the names don't matter to it.
      */
     @Override
     public List<Route> routes() {
         List<Route> routes = new ArrayList<>();
         StringBuilder path = new StringBuilder("/{index}");
         for (int d = 1; d < MAX_DEPTH; d++) {
-            path.append("/{s3_k").append(d).append('}');
+            path.append(d == 1 ? "/{_slice}" : "/{s3_k" + d + "}");
             for (RestRequest.Method m : List.of(RestRequest.Method.PUT, RestRequest.Method.POST, RestRequest.Method.DELETE)) {
                 routes.add(new Route(m, path.toString()));
             }
