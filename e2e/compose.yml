@@ -1,0 +1,49 @@
+# Elasticsearch with the plugin baked in (e2e/run.sh builds ES_IMAGE from docker/Dockerfile), set up as the
+# README's "Set up" says, plus the S3 clients e2e/run.sh runs against it (`compose run`, profile "clients").
+services:
+  es:
+    image: ${ES_IMAGE:?run through e2e/run.sh}
+    environment:
+      discovery.type: single-node
+      ELASTIC_PASSWORD: ${ES_PASSWORD}
+      xpack.security.http.ssl.enabled: "false"
+      # README "Set up" 1: let S3 requests reach the plugin
+      xpack.security.authc.anonymous.username: s3_anonymous
+      xpack.security.authc.anonymous.roles: s3_anonymous
+      xpack.security.authc.anonymous.authz_exception: "false"
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+    ports: ["127.0.0.1::9200"]
+
+  # AWS CLI v2, current release: aws-chunked bodies with trailing checksums
+  aws:
+    image: ${AWS_CLI_IMAGE:-amazon/aws-cli:latest}
+    profiles: [clients]
+    environment:
+      AWS_CONFIG_FILE: /data/aws-config
+      AWS_ACCESS_KEY_ID: ${S3_AK:-}
+      AWS_SECRET_ACCESS_KEY: ${S3_SK:-}
+    volumes: ["${E2E_DATA:-./out/work/data}:/data:ro"]
+
+  # an older AWS CLI (the README's example version), plain signed bodies
+  aws-old:
+    image: ${AWS_CLI_OLD_IMAGE:-amazon/aws-cli:2.17.0}
+    profiles: [clients]
+    environment:
+      AWS_CONFIG_FILE: /data/aws-config
+      AWS_ACCESS_KEY_ID: ${S3_AK:-}
+      AWS_SECRET_ACCESS_KEY: ${S3_SK:-}
+    volumes: ["${E2E_DATA:-./out/work/data}:/data:ro"]
+
+  # rclone with the README's flags
+  rclone:
+    image: ${RCLONE_IMAGE:-rclone/rclone:latest}
+    profiles: [clients]
+    environment:
+      RCLONE_CONFIG_ES_TYPE: s3
+      RCLONE_CONFIG_ES_PROVIDER: Other
+      RCLONE_CONFIG_ES_ENDPOINT: http://es:9200
+      RCLONE_CONFIG_ES_REGION: us-east-1
+      RCLONE_CONFIG_ES_ACCESS_KEY_ID: ${S3_AK:-}
+      RCLONE_CONFIG_ES_SECRET_ACCESS_KEY: ${S3_SK:-}
+    volumes: ["${E2E_DATA:-./out/work/data}:/data:ro"]
