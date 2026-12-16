@@ -10,6 +10,7 @@
 #   no versions   every Elasticsearch release from minEsVersion (to maxEsVersion, if set; needs gh)
 #   --local       test zips built from this checkout (./build-plugin.sh) instead of the published release
 #   --keep        leave the containers of the last version running, for a look around
+#   E2E_ZIPS=<dir>  test the zips in <dir> instead (scripts/release.sh sets it before publishing)
 set -euo pipefail
 
 E2E_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -58,25 +59,34 @@ compose() { ES_IMAGE=${ES_IMAGE:-none} docker compose -p "$PROJECT" -f "$E2E_DIR
 
 # --- the plugin zip and the image -------------------------------------------------------------
 
-zip_for() {  # zip_for <es version>: prints the zip's path
-  local v=$1 dir="$WORK/zips"
-  mkdir -p "$dir"
+zip_for() {  # zip_for <es version>: prints the zip's path; fails if that exact zip can't be had
+  local v=$1 dir
   if $FROM_LOCAL; then
+    dir="$WORK/zips-local"; rm -rf "$dir"; mkdir -p "$dir"   # a fresh build every run, never a cached one
     # build-plugin.sh rewrites esVersion in some repos; put it back afterwards
     local props; props=$(cat "$REPO_DIR/plugin/gradle.properties")
     (cd "$REPO_DIR" && ES_VERSION=$v ./build-plugin.sh >"$OUT/build-$v.log" 2>&1) \
       || { printf '%s\n' "$props" >"$REPO_DIR/plugin/gradle.properties"; echo "build for $v failed: $OUT/build-$v.log" >&2; return 1; }
     printf '%s\n' "$props" >"$REPO_DIR/plugin/gradle.properties"
-    cp "$REPO_DIR"/dist/"$ZIP_PREFIX"-*-es"$v".zip "$dir/"
+    cp "$REPO_DIR"/dist/"$ZIP_PREFIX"-"$PLUGIN_VERSION"-es"$v".zip "$dir/" \
+      || { echo "build for $v made no $ZIP_PREFIX-$PLUGIN_VERSION-es$v.zip" >&2; return 1; }
     # leave dist/ as committed
     git -C "$REPO_DIR" checkout -q -- dist 2>/dev/null || true
     git -C "$REPO_DIR" clean -fq -- dist 2>/dev/null || true
+  elif [ -n "${E2E_ZIPS:-}" ]; then
+    # zips made elsewhere, e.g. by scripts/release.sh before it publishes them
+    dir=$E2E_ZIPS
   else
+    # releases only: a local build must never stand in for a release asset
+    dir="$WORK/zips-release"; mkdir -p "$dir"
     local name="$ZIP_PREFIX-$PLUGIN_VERSION-es$v.zip"
     [ -f "$dir/$name" ] || gh release download "v$PLUGIN_VERSION" -R "$(gh repo view "$REPO_DIR" --json nameWithOwner -q .nameWithOwner 2>/dev/null || echo "lnetto/$REPO_NAME")" \
-      -p "$name" -D "$dir" >/dev/null
+      -p "$name" -D "$dir" >/dev/null 2>&1 \
+      || { echo "release v$PLUGIN_VERSION has no $name" >&2; return 1; }
   fi
-  ls "$dir"/"$ZIP_PREFIX"-*-es"$v".zip | tail -1
+  local zip="$dir/$ZIP_PREFIX-$PLUGIN_VERSION-es$v.zip"
+  [ -f "$zip" ] || { echo "no $zip" >&2; return 1; }
+  echo "$zip"
 }
 
 build_image() {  # build_image <es version>: the repo's docker/Dockerfile with that zip; sets ES_IMAGE
