@@ -43,7 +43,9 @@ public class S3HttpPlugin extends Plugin implements ActionPlugin, ReloadablePlug
         cs.addSettingsUpdateConsumer(S3HttpSettings.TARGET, indexer::setTarget);
         cs.addSettingsUpdateConsumer(S3HttpSettings.METADATA, indexer::setMetadata);
         cs.addSettingsUpdateConsumer(S3HttpSettings.ACCESS_KEYS, svc.accessKeys::set, AccessKeys::validate);
+        cs.addSettingsUpdateConsumer(S3HttpSettings.ACCESS_KEY_BUCKETS, svc.accessKeys::setScopes, AccessKeys::validateScopes);
         cs.addSettingsUpdateConsumer(S3HttpSettings.BUCKETS, svc::setBuckets);
+        cs.addSettingsUpdateConsumer(S3HttpSettings.TRUSTED_PROXIES, svc.trustedProxies::set, TrustedProxies::validate);
         cs.addSettingsUpdateConsumer(S3HttpSettings.RETRY_DELAY, svc::setRetryDelay);
         TimeValue[] expiry = {S3HttpSettings.MULTIPART_EXPIRY.get(settings)};
         cs.addSettingsUpdateConsumer(S3HttpSettings.MULTIPART_EXPIRY, v -> expiry[0] = v);

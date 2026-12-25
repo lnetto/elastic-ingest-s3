@@ -575,4 +575,137 @@ class UnitTests {
         assertEquals(false, KeyCheckAction.isApiKey(null));
         assertEquals(false, KeyCheckAction.isApiKey("not an Authentication"));
     }
+
+    static String client(TrustedProxies proxies, String peer, String forwardedFor) {
+        return proxies.client(org.elasticsearch.common.network.InetAddresses.forString(peer), forwardedFor);
+    }
+
+    /** With no proxy listed, the default, the header is only text the sender chose. */
+    @Test
+    void forwardedForIsIgnoredUnlessThePeerIsATrustedProxy() {
+        TrustedProxies proxies = new TrustedProxies();
+        assertEquals("192.0.2.7", client(proxies, "192.0.2.7", "203.0.113.9"));
+        assertEquals("192.0.2.7", client(proxies, "192.0.2.7", null));
+        assertNull(proxies.client(null, "203.0.113.9"));
+        proxies.set(List.of("10.0.0.0/8"));
+        assertEquals("192.0.2.7", client(proxies, "192.0.2.7", "203.0.113.9")); // not from a proxy
+        assertEquals("203.0.113.9", client(proxies, "10.1.2.3", "203.0.113.9"));
+        assertEquals("10.1.2.3", client(proxies, "10.1.2.3", null));
+        proxies.set(List.of());
+        assertEquals("10.1.2.3", client(proxies, "10.1.2.3", "203.0.113.9"));
+    }
+
+    @Test
+    void forwardedForRightMostEntryThatIsNoProxy() {
+        TrustedProxies proxies = new TrustedProxies();
+        proxies.set(List.of("10.0.0.0/8", " 192.168.1.1 ", "fd00::/8"));
+        // what the client wrote first is never believed
+        assertEquals("203.0.113.9", client(proxies, "10.1.2.3", "1.1.1.1, 203.0.113.9"));
+        assertEquals("203.0.113.9", client(proxies, "10.1.2.3", "1.1.1.1,203.0.113.9 , 192.168.1.1, 10.9.9.9"));
+        assertEquals("192.168.1.2", client(proxies, "10.1.2.3", "203.0.113.9, 192.168.1.2"));
+        assertEquals("2001:db8:0:0:0:0:0:1", client(proxies, "fd00::5", "2001:db8::1, fd12::1"));
+        assertEquals("2001:db8:0:0:0:0:0:1", client(proxies, "10.1.2.3", "[2001:db8::1]:4711"));
+        assertEquals("203.0.113.9", client(proxies, "10.1.2.3", "203.0.113.9:4711"));
+        // every entry a proxy: the peer
+        assertEquals("10.1.2.3", client(proxies, "10.1.2.3", "10.0.0.1, 192.168.1.1"));
+    }
+
+    /** An entry that is no address ends the walk at the peer: never an exception, never the header's text. */
+    @Test
+    void malformedForwardedForFallsBackToThePeer() {
+        TrustedProxies proxies = new TrustedProxies();
+        proxies.set(List.of("10.0.0.0/8"));
+        for (String bad : List.of("", " ", ",", ",,,", "unknown", "203.0.113.9,", "203.0.113.9, ", "example.com", "1.2.3", "1.2.3.4.5",
+            "999.1.1.1", "[::1", "[]", "]:1", "fe80::1%eth0", "<script>", "203.0.113.9 203.0.113.10", ":", "::::::::::",
+            "\u0000", "x".repeat(10_000), "1.1.1.1, _hidden, 10.0.0.2")) {
+            assertEquals("10.1.2.3", client(proxies, "10.1.2.3", bad), bad);
+        }
+        // entries right of the bad one are still read
+        assertEquals("203.0.113.9", client(proxies, "10.1.2.3", "garbage, 203.0.113.9, 10.0.0.2"));
+    }
+
+    @Test
+    void trustedProxiesValidation() {
+        assertEquals(0, TrustedProxies.parse(List.of()).size());
+        List<TrustedProxies.Range> r = TrustedProxies.parse(List.of("10.0.0.0/8", "192.168.1.1", "::1", "fd00::/8", "0.0.0.0/0", "10.20.30.40/20"));
+        assertEquals(List.of(8, 32, 128, 8, 0, 20), r.stream().map(TrustedProxies.Range::prefix).toList());
+        java.net.InetAddress a = org.elasticsearch.common.network.InetAddresses.forString("10.20.31.255");
+        assertEquals(List.of(true, false, false, false, true, true), r.stream().map(x -> x.contains(a)).toList());
+        assertFalse(r.get(5).contains(org.elasticsearch.common.network.InetAddresses.forString("10.20.48.0")));
+        assertFalse(r.get(3).contains(org.elasticsearch.common.network.InetAddresses.forString("fe00::1")));
+        for (String bad : List.of("", "proxy.example.com", "10.0.0.0/33", "10.0.0.0/-1", "10.0.0.0/", "10.0.0.0/x", "::1/129", "/8", "10.0.0/8",
+            "10.0.0.0/8/8", "10.0.0.1 10.0.0.2")) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> TrustedProxies.parse(List.of("10.0.0.1", bad)), bad);
+            assertTrue(e.getMessage().startsWith("s3.trusted_proxies: entry 2: "), e.getMessage());
+            assertTrue(bad.length() < 4 || e.getMessage().contains(bad) == false, e.getMessage());
+        }
+    }
+
+    @Test
+    void accessKeyBuckets() {
+        AccessKeys keys = new AccessKeys();
+        AccessKeys.Key web = new AccessKeys.Key("web", "AKIAWEB", "s"), db = new AccessKeys.Key("db", "AKIADB", "s");
+        assertTrue(keys.bucketAllowed(web, "anything"));
+        keys.setScopes(List.of("AKIAWEB=logs", " AKIADB=metrics| db-* "));
+        assertTrue(keys.bucketAllowed(web, "logs"));
+        assertFalse(keys.bucketAllowed(web, "metrics"));
+        assertFalse(keys.bucketAllowed(web, "logs2"));
+        assertFalse(keys.bucketAllowed(web, "LOGS"));
+        assertTrue(keys.bucketAllowed(db, "metrics"));
+        assertTrue(keys.bucketAllowed(db, "db-audit"));
+        assertFalse(keys.bucketAllowed(db, "logs"));
+        // a key with no entry is not limited
+        assertTrue(keys.bucketAllowed(new AccessKeys.Key("other", "AKIAOTHER", "s"), "metrics"));
+        keys.setScopes(List.of());
+        assertTrue(keys.bucketAllowed(web, "metrics"));
+    }
+
+    @Test
+    void accessKeyBucketsValidation() {
+        assertEquals(Map.of("AKIA1", List.of("a", "b*")), AccessKeys.parseScopes(List.of("AKIA1=a|b*")));
+        for (String bad : List.of("", "AKIA1", "AKIA1=", "=logs", "AKIA1=logs|", "AKIA1=|logs", "AKIA1=a||b", "AKIA0=s3cr3tBucket",
+            "s3cr3t name=AKIA1", "web=AKIA1:s3cr3tValue=", "AKIA1:s3cr3tValue", "AKIA1=lo gs",
+            "AKIA1=logs/s3cr3t")) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> AccessKeys.parseScopes(List.of("AKIA0=ok", bad)),
+                bad);
+            assertTrue(e.getMessage().startsWith("s3.access_key_buckets: entry 2: "), e.getMessage());
+            assertFalse(e.getMessage().contains("s3cr3t"), e.getMessage());
+            assertFalse(e.getMessage().contains("AKIA"), e.getMessage());
+        }
+    }
+
+    /** What a verified request is told about its bucket: its key's limit first, so it never learns which buckets exist. */
+    @Test
+    void scopedKeyIsDeniedOutsideItsBuckets() {
+        AccessKeys.Key web = new AccessKeys.Key("web", "AKIAWEB", "s"), db = new AccessKeys.Key("db", "AKIADB", "s");
+        S3Service svc = new S3Service(Settings.builder().putList("s3.access_keys", "web=AKIAWEB:s", "db=AKIADB:s")
+            .putList("s3.buckets", "logs", "metrics").putList("s3.access_key_buckets", "AKIADB=metrics|scratch").build(), null, null, null);
+        assertNull(svc.refusal(web, "logs"));
+        assertNull(svc.refusal(web, "metrics"));
+        assertEquals("NoSuchBucket", svc.refusal(web, "other").code());
+        assertNull(svc.refusal(db, "metrics"));
+        assertEquals(new S3Error(403, "AccessDenied", "Access Denied"), svc.refusal(db, "logs"));
+        assertEquals("AccessDenied", svc.refusal(db, "other").code());
+        // inside its limit, s3.buckets still decides
+        assertEquals("NoSuchBucket", svc.refusal(db, "scratch").code());
+        // bad entries in elasticsearch.yml stop the node instead of leaving a key unlimited
+        assertThrows(IllegalArgumentException.class, () -> new S3Service(Settings.builder().putList("s3.access_key_buckets", "AKIADB").build(),
+            null, null, null));
+        assertThrows(IllegalArgumentException.class, () -> new S3Service(Settings.builder().putList("s3.trusted_proxies", "proxy").build(),
+            null, null, null));
+    }
+
+    /** Whatever holds a secret stays out of the settings APIs; the lists without one can be read back. */
+    @Test
+    void secretSettingsAreFiltered() {
+        assertTrue(S3HttpSettings.ACCESS_KEYS.isFiltered());
+        for (org.elasticsearch.common.settings.Setting<?> s : S3HttpSettings.all()) {
+            boolean secret = s == S3HttpSettings.ACCESS_KEYS;
+            assertEquals(secret, s.isFiltered(), s.getKey());
+            assertTrue(s == S3HttpSettings.API_KEY || s.isDynamic() && s.hasNodeScope(), s.getKey());
+        }
+        assertTrue(S3HttpSettings.API_KEY instanceof org.elasticsearch.common.settings.SecureSetting);
+        assertEquals(List.of(), S3HttpSettings.TRUSTED_PROXIES.get(Settings.EMPTY));
+        assertEquals(List.of(), S3HttpSettings.ACCESS_KEY_BUCKETS.get(Settings.EMPTY));
+    }
 }
