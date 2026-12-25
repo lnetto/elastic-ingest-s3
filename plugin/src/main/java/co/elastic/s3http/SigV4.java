@@ -113,11 +113,6 @@ final class SigV4 {
         if (streaming && AwsChunked.MODES.contains(payloadHash) == false) {
             return Result.fail("NotImplemented", 501, "x-amz-content-sha256 [" + payloadHash + "] is not supported (SigV4a is not)");
         }
-        if (streaming == false && UNSIGNED.equals(payloadHash) == false && MessageDigest.isEqual(
-            HEX.formatHex(sha256(body)).getBytes(StandardCharsets.US_ASCII),
-            payloadHash.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII)) == false) {
-            return Result.fail("XAmzContentSHA256Mismatch", 400, "The provided 'x-amz-content-sha256' header does not match what was computed.");
-        }
 
         for (String name : signedHeaders.split(";")) {
             if (headers.get(name) == null) {
@@ -137,6 +132,14 @@ final class SigV4 {
                 + HEX.formatHex(sha256(canonical.getBytes(StandardCharsets.UTF_8)));
             if (MessageDigest.isEqual(HEX.formatHex(hmac(k, stringToSign)).getBytes(StandardCharsets.US_ASCII), provided)) {
                 if (streaming == false) {
+                    // only now is the body hashed: the signature covers the hash the client declared, and the access
+                    // key id alone (no secret: it is in every document) must not buy megabytes of SHA-256 per request
+                    if (UNSIGNED.equals(payloadHash) == false && MessageDigest.isEqual(
+                        HEX.formatHex(sha256(body)).getBytes(StandardCharsets.US_ASCII),
+                        payloadHash.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII)) == false) {
+                        return Result.fail("XAmzContentSHA256Mismatch", 400,
+                            "The provided 'x-amz-content-sha256' header does not match what was computed.");
+                    }
                     return new Result(key, null, body, Map.of());
                 }
                 AwsChunked.Decoded d = AwsChunked.decode(body, payloadHash, headers, new Signer(k, amzDate, scopeString, signature.toLowerCase(Locale.ROOT)));

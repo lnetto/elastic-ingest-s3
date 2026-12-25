@@ -69,7 +69,9 @@ POST _security/api_key
 {"name":"ingest-s3","role_descriptors":{"writer":{"indices":[{"names":["logs-*-*","metrics-*-*"],"privileges":["create_doc","auto_configure"]}]}}}
 ```
 
-The key must be able to write every data stream a line can end up in, including any a pipeline reroutes to.
+The key must be able to write every data stream a line can end up in, including any a pipeline reroutes to,
+and should be able to write nothing else: narrow `names` to the streams you use (`logs-s3.*-*` if nothing is
+rerouted).
 Install the plugin first: Elasticsearch won't start with a keystore entry no plugin knows.
 
 **3. Create access keys for your senders.** Make up an id and a secret:
@@ -84,7 +86,9 @@ PUT _cluster/settings
 ```
 
 `web-tier=` is an optional name, recorded as `s3.access_key_name`. Each `PUT` replaces the list; revoke a key by
-leaving it out. `s3.buckets` is optional.
+leaving it out. `s3.buckets` is optional. The secrets are hidden from the settings APIs, but they are in the
+cluster state: on every master-eligible node's disk, and in any snapshot that includes the global state. Treat
+both like the secrets themselves.
 
 **4. Point your senders at it**, path-style, with a read timeout of a few minutes (the answer comes once every
 line is indexed):
@@ -107,6 +111,10 @@ s3 =
 Not supported: GET, HEAD, LIST, DELETE, creating buckets (nothing is stored), virtual-hosted addressing,
 presigned URLs, SigV4a.
 
+Multipart parts can be 64 MiB at most (clients send 5 to 16 MiB unless told otherwise; the AWS CLI picks larger
+ones by itself only past 80 GB), and the parts a node is storing at one moment an eighth of its heap together:
+past that it answers `503 SlowDown` and the client retries. With a 1 GB heap that is 16 parts of 8 MiB at once.
+
 ## Test it
 
 ```bash
@@ -125,14 +133,18 @@ FROM logs-* | WHERE event.module == "s3"
 | 406 `Not Acceptable` | the client sent `Content-Type: text/plain` (AWS CLI with a `.txt` file): add `--no-guess-mime-type` |
 | 403 `RequestTimeTooSkewed` | the sender's clock is more than 15 minutes off |
 | 404 `NoSuchBucket` | bucket not in `s3.buckets` |
-| 503 `SlowDown` | Elasticsearch is busy, or the API key can't write the target; the client retries |
+| 503 `SlowDown` | Elasticsearch is busy, too many parts are arriving at once, or the API key can't write the target; the client retries |
+| 400 `EntityTooLarge` | a multipart part over 64 MiB: lower the client's part size |
+| 400 `MalformedXML` | a `CompleteMultipartUpload` that isn't a list of at most 10,000 closed `<Part>`s, each with a `<PartNumber>` |
 | 401 | the anonymous settings are missing |
 
 ## Data streams and parsing
 
 Lines land in `logs-s3.generic-default`, with the line in `message`. `s3.target` changes that: `{bucket}` is the
 bucket and `{name}` the value of a `name=value` folder in the key, so with `logs-s3.{service}-default` an upload
-to `s3://logs/app/service=cart/x.ndjson` goes to `logs-s3.cart-default`.
+to `s3://logs/app/service=cart/x.ndjson` goes to `logs-s3.cart-default`. With a placeholder, whoever holds an
+access key chooses the name, and so can create any number of data streams, anywhere the API key can write:
+set `s3.buckets`, and keep the API key to the plugin's own pattern (`logs-s3.*-*`).
 
 The plugin installs an index template for `logs-s3.*-*` (the `logs` settings and mappings, `s3.*` fields, the
 failure store) whose default pipeline calls `global@custom`, `logs@custom`, `logs-s3@custom` and
@@ -179,20 +191,20 @@ dropped, and the upload still answers `200`.
 | `s3.access_key_name`, `.access_key_id` | who uploaded it |
 | `s3.request.*` | the upload: `id`, `received`, `node`, `remote_address`, `user_agent`, `bytes` |
 
-An object that can't be read (corrupt, a line over 16 MiB, past 50 million lines or 1 GiB decompressed) keeps
-the lines before the problem and adds one document with `error.message`; the upload answers `200` so the client
-doesn't resend it forever.
+An object that can't be read (corrupt, a line over 16 MiB, past 50 million lines, or decompressing to more than
+100 times its uploaded size and more than 64 MiB) keeps the lines before the problem and adds one document with
+`error.message`; the upload answers `200` so the client doesn't resend it forever.
 
 ## Settings
 
 | setting | default | |
 |---|---|---|
-| `s3.access_keys` | — | `[name=]ACCESS_KEY_ID:SECRET`; never shown by `GET` |
+| `s3.access_keys` | — | `[name=]ACCESS_KEY_ID:SECRET`; never shown by `GET`, but stored in the cluster state |
 | `s3.buckets` | any | accepted bucket names |
 | `s3.target` | `logs-s3.generic-default` | data stream; `{bucket}` and `{<key partition>}` placeholders |
 | `s3.templates.enabled` | `true` | `false`: manage the `logs-s3.*-*` template yourself |
 | `s3.metadata` | `full` | `minimal`: only `s3.bucket`, `.key`, `.line`, `.access_key_name`, `agent.*`, `event.module`; 25–38% faster |
-| `s3.retry_delay` | `10s` | how long a 503/500, or a wrong signature for a known key, is held back |
+| `s3.retry_delay` | `10s` | how long a 503/500, or a wrong signature for a known key, is held back (at most 1,000 answers at a time, and an eighth of the heap in request bodies; the rest are answered at once) |
 | `s3.multipart_expiry` | `24h` | uploads neither completed nor aborted are deleted after this |
 | `s3.api_key` | — | keystore; the identity lines are written with |
 

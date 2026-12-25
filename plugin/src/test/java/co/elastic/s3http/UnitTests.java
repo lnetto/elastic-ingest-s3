@@ -12,6 +12,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
@@ -19,9 +20,11 @@ import java.util.Map;
 import java.util.zip.GZIPOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class UnitTests {
@@ -65,6 +68,33 @@ class UnitTests {
         assertThrows(IllegalArgumentException.class, () -> AccessKeys.parse(List.of("nosecret")));
         assertThrows(IllegalArgumentException.class, () -> AccessKeys.parse(List.of("a b=AKIA1:x")));
         assertThrows(IllegalArgumentException.class, () -> AccessKeys.parse(List.of("AKIA1:x", "AKIA1:y")));
+    }
+
+    /** '=' names a key only before the id: a base64 secret ends in it. */
+    @Test
+    void accessKeySecretsMayContainEquals() {
+        Map<String, AccessKeys.Key> k = AccessKeys.parse(List.of("AKIA123:ab/cd+ef==", "dc1=AKIA456:x=y="));
+        assertEquals("ab/cd+ef==", k.get("AKIA123").secret());
+        assertEquals("AKIA123", k.get("AKIA123").name());
+        assertEquals("x=y=", k.get("AKIA456").secret());
+        assertEquals("dc1", k.get("AKIA456").name());
+        // a name may itself hold a ':', as it always could
+        k = AccessKeys.parse(List.of("dc1:web=AKIA789:s3cr/et=", "AKIA000:ab=cd:ef", "AKIA111:abcd="));
+        assertEquals(new AccessKeys.Key("dc1:web", "AKIA789", "s3cr/et="), k.get("AKIA789"));
+        assertEquals(new AccessKeys.Key("AKIA000", "AKIA000", "ab=cd:ef"), k.get("AKIA000"));
+        assertEquals(new AccessKeys.Key("AKIA111", "AKIA111", "abcd="), k.get("AKIA111"));
+    }
+
+    /** A refused entry is named by its position: its text may be a secret, wherever in the entry it was put. */
+    @Test
+    void accessKeyErrorsNeverEchoTheEntry() {
+        for (String bad : List.of("s3cr3t/Value+1:AKIA1", "s3cr3t name=AKIA1:s3cr3tValue", "s3cr3tValue", "AKIA1:", ":s3cr3tValue",
+            "AKIA0:s3cr3tValue")) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> AccessKeys.parse(List.of("AKIA0:ok", bad)), bad);
+            assertFalse(e.getMessage().contains("s3cr3t"), e.getMessage());
+            assertFalse(e.getMessage().contains("AKIA"), e.getMessage());
+            assertTrue(e.getMessage().contains("entry 2"), e.getMessage());
+        }
     }
 
     @Test
@@ -246,7 +276,7 @@ class UnitTests {
     void decompressedSizeIsCapped() throws IOException {
         byte[] bomb = compress("zstd", "{\"a\":1}\n".repeat(200_000).getBytes()); // 1.6 MB from a few KB
         try (ObjectDecoder.Records r = ObjectDecoder.open(new BytesArray(bomb).streamInput(), bomb.length, false).records()) {
-            // under the 1 GiB floor: read in full
+            // under the 64 MiB floor: read in full
             int n = 0;
             while (r.next() != null) {
                 n++;
@@ -255,6 +285,22 @@ class UnitTests {
         }
         ObjectDecoder.LineLimit limit = new ObjectDecoder.LineLimit(new BytesArray("a\nb\nc\n".getBytes()).streamInput(), 100, 4);
         assertThrows(IOException.class, () -> limit.readAllBytes());
+    }
+
+    /** A few KB must not become a gigabyte of lines: past 64 MiB an object may only be 100 times what was uploaded. */
+    @Test
+    void smallUploadCannotDecompressPastTheFloor() throws IOException {
+        String line = "x".repeat(1023) + "\n";
+        int lines = (65 << 20) / line.length();
+        byte[] bomb = compress("gzip", line.repeat(lines).getBytes()); // 65 MiB
+        assertTrue(bomb.length * 100L < 64 << 20, "compressed to " + bomb.length);
+        try (ObjectDecoder.Records r = ObjectDecoder.open(new BytesArray(bomb).streamInput(), bomb.length, false).records()) {
+            IOException e = assertThrows(IOException.class, () -> {
+                while (r.next() != null) {}
+            });
+            assertTrue(e.getMessage().contains("decompresses to more than " + (64 << 20)), e.getMessage());
+            assertTrue(r.number() > 60_000 && r.number() < lines, "cut at line " + r.number());
+        }
     }
 
     @Test
@@ -397,6 +443,118 @@ class UnitTests {
             new Multipart.Part(3, "00000000000000000000000000000003"), new Multipart.Part(4, "00000000000000000000000000000004")),
             Multipart.parseCompletion(xml));
         assertEquals(32, Multipart.newUploadId().length());
+    }
+
+    /** Whatever the old pattern took from clients: whitespace and newlines, either order, other elements, quoted ETags or none. */
+    @Test
+    void completionXmlAsClientsWriteIt() {
+        String xml = "<CompleteMultipartUpload>\n  <Part>\n    <PartNumber> 1\n</PartNumber>\n    <ETag>\"AA\"</ETag>\n  </Part>\n"
+            + "  <Part><ChecksumCRC32>x</ChecksumCRC32><ETag> &quot;bb&quot; </ETag><ChecksumType>FULL_OBJECT</ChecksumType>"
+            + "<PartNumber>10000</PartNumber></Part>\n"
+            + "  <Part><PartNumber>3</PartNumber></Part>\n</CompleteMultipartUpload>";
+        assertEquals(List.of(new Multipart.Part(1, "aa"), new Multipart.Part(10000, "bb"), new Multipart.Part(3, null)),
+            Multipart.parseCompletion(xml));
+        assertEquals(List.of(), Multipart.parseCompletion("<CompleteMultipartUpload></CompleteMultipartUpload>"));
+        assertEquals(List.of(), Multipart.parseCompletion(""));
+    }
+
+    /** Not a list of parts is an empty list, which assemble() answers as MalformedXML. */
+    @Test
+    void malformedCompletionXmlListsNothing() {
+        String ok = "<Part><PartNumber>1</PartNumber><ETag>aa</ETag></Part>";
+        assertEquals(1, Multipart.parseCompletion(ok).size());
+        for (String bad : List.of(ok + "<Part><PartNumber>2</PartNumber><ETag>bb</ETag>", // never closed
+            ok + "<Part><ETag>bb</ETag></Part>", ok + "<Part><PartNumber>x</PartNumber></Part>", ok + "<Part><PartNumber>123456</PartNumber></Part>",
+            ok + "<Part><PartNumber>2</Part>", ok.repeat(Multipart.MAX_PARTS + 1))) {
+            assertEquals(List.of(), Multipart.parseCompletion(bad), bad.length() > 200 ? "too many parts" : bad);
+        }
+        assertEquals(Multipart.MAX_PARTS, Multipart.parseCompletion(ok.repeat(Multipart.MAX_PARTS)).size());
+    }
+
+    /** A Part that is never closed, over and over: read in one pass, where a pattern rescanned the body for each. */
+    @Test
+    void completionXmlIsReadInLinearTime() {
+        String unclosed = "<Part>".repeat((128 << 10) / 6); // 128 KB; the handler reads up to 4 MiB
+        assertEquals(List.of(), assertTimeoutPreemptively(Duration.ofSeconds(2), () -> Multipart.parseCompletion(unclosed)));
+        String numbers = "<Part>" + "<PartNumber>".repeat((4 << 20) / 12);
+        assertEquals(List.of(), assertTimeoutPreemptively(Duration.ofSeconds(2), () -> Multipart.parseCompletion(numbers)));
+        String closed = "<Part><PartNumber>1</PartNumber><ETag>".repeat(1000) + "</Part>";
+        assertEquals(1, assertTimeoutPreemptively(Duration.ofSeconds(2), () -> Multipart.parseCompletion(closed)).size());
+    }
+
+    @Test
+    void partsAreCappedInSize() {
+        assertNull(Multipart.partTooLarge(8 << 20)); // AWS CLI and SDK default
+        assertNull(Multipart.partTooLarge(50 << 20)); // Fluent Bit's largest upload_chunk_size
+        assertNull(Multipart.partTooLarge(Multipart.MAX_PART_BYTES));
+        S3Error e = Multipart.partTooLarge(Multipart.MAX_PART_BYTES + 1);
+        assertEquals("EntityTooLarge", e.code());
+        assertEquals(400, e.status());
+        assertEquals(64L << 20, Multipart.MAX_PART_BYTES);
+    }
+
+    /** What putPart indexes: the part's bytes whole, also when the body arrived in several buffers. */
+    @Test
+    void partDocumentHoldsTheBytes() throws IOException {
+        org.elasticsearch.common.bytes.BytesReference body = org.elasticsearch.common.bytes.CompositeBytesReference.of(
+            new BytesArray("hello "), new BytesArray("world"));
+        Map<String, Object> doc = org.elasticsearch.common.xcontent.XContentHelper.convertToMap(
+            org.elasticsearch.common.bytes.BytesReference.bytes(Multipart.partSource("u", 7, body, "etag")), false,
+            org.elasticsearch.xcontent.XContentType.SMILE).v2();
+        assertEquals("u", doc.get("upload_id"));
+        assertEquals(7, doc.get("part"));
+        assertEquals("etag", doc.get("etag"));
+        assertEquals(11, ((Number) doc.get("bytes")).intValue());
+        assertEquals("hello world", new String((byte[]) doc.get("data"), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void budgetBoundsBytesAndCount() {
+        Budget b = new Budget(100, 3);
+        assertTrue(b.tryAcquire(60));
+        assertFalse(b.tryAcquire(41)); // over the bytes
+        assertTrue(b.tryAcquire(40));
+        assertTrue(b.tryAcquire(0));
+        assertFalse(b.tryAcquire(0)); // over the count
+        b.release(60);
+        b.release(40);
+        b.release(0);
+        // on its own even one larger than the whole budget goes in: it could never be stored otherwise
+        assertTrue(b.tryAcquire(500));
+        assertFalse(b.tryAcquire(1));
+        b.release(500);
+        assertTrue(b.tryAcquire(100));
+    }
+
+    /** Answers held for s3.retry_delay are bounded; past the bound the answer goes out at once. */
+    @Test
+    void delayedAnswersAreBounded() {
+        Budget held = new Budget(1000, 2);
+        List<Runnable> scheduled = new ArrayList<>();
+        List<String> answered = new ArrayList<>();
+        org.elasticsearch.core.TimeValue delay = org.elasticsearch.core.TimeValue.timeValueSeconds(10);
+        S3Service.delay(held, 10, delay, () -> answered.add("a"), (r, d) -> scheduled.add(r));
+        S3Service.delay(held, 10, delay, () -> answered.add("b"), (r, d) -> scheduled.add(r));
+        assertEquals(List.of(), answered);
+        S3Service.delay(held, 10, delay, () -> answered.add("c"), (r, d) -> scheduled.add(r)); // a third: not held
+        assertEquals(List.of("c"), answered);
+        assertEquals(2, scheduled.size());
+        scheduled.get(0).run(); // the delay passed: answered, and its place is free
+        assertEquals(List.of("c", "a"), answered);
+        S3Service.delay(held, 2000, delay, () -> answered.add("d"), (r, d) -> scheduled.add(r)); // too many bytes held with "b"
+        assertEquals(List.of("c", "a", "d"), answered);
+        S3Service.delay(held, 10, delay, () -> answered.add("e"), (r, d) -> scheduled.add(r));
+        assertEquals(3, scheduled.size());
+        // no delay configured: at once, nothing held
+        S3Service.delay(held, 10, org.elasticsearch.core.TimeValue.ZERO, () -> answered.add("f"), (r, d) -> scheduled.add(r));
+        assertEquals(List.of("c", "a", "d", "f"), answered);
+        // a scheduler that refuses (the node is stopping) gives the place back
+        scheduled.get(1).run();
+        scheduled.get(2).run();
+        assertThrows(IllegalStateException.class, () -> S3Service.delay(held, 10, delay, () -> {}, (r, d) -> {
+            throw new IllegalStateException("stopping");
+        }));
+        assertTrue(held.tryAcquire(990) && held.tryAcquire(10));
     }
 
     @Test

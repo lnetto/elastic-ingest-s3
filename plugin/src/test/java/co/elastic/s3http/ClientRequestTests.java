@@ -1,6 +1,7 @@
 package co.elastic.s3http;
 
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.junit.jupiter.api.Test;
@@ -109,6 +110,37 @@ class ClientRequestTests {
         other.set(List.of("someoneelse:" + SECRET));
         assertEquals("InvalidAccessKeyId",
             SigV4.verify(c.method(), c.rawPath(), "", c.headers(), new BytesArray(c.body()), other, c.signedAt()).error().code());
+    }
+
+    /**
+     * The signature is checked before the body is hashed: the access key id is no secret, so whoever knows one
+     * must not get megabytes hashed per request without the secret as well.
+     */
+    @Test
+    void signatureIsCheckedBeforeTheBodyIsRead() throws IOException {
+        ClientRequest c = request("awscli_put_signed");
+        byte[] tampered = c.body().clone();
+        tampered[0] ^= 1;
+        // wrong secret and a body that is not what the header says: the signature is what is reported
+        assertEquals("SignatureDoesNotMatch",
+            new ClientRequest(c.method(), c.rawPath(), "", c.headers(), tampered).verify("wrong", c.signedAt()).error().code());
+        // and the body is never touched
+        BytesReference untouchable = (BytesReference) java.lang.reflect.Proxy.newProxyInstance(BytesReference.class.getClassLoader(),
+            new Class<?>[] {BytesReference.class}, (proxy, method, args) -> {
+                throw new AssertionError("body read before the signature was verified: " + method.getName());
+            });
+        AccessKeys keys = new AccessKeys();
+        keys.set(List.of("cli=AKIDTEST01:wrong"));
+        assertEquals("SignatureDoesNotMatch",
+            SigV4.verify(c.method(), c.rawPath(), "", c.headers(), untouchable, keys, c.signedAt()).error().code());
+        for (String name : List.of("awscli_put_chunked_trailer", "awscli_complete")) {
+            ClientRequest o = request(name);
+            assertEquals("SignatureDoesNotMatch",
+                SigV4.verify(o.method(), o.rawPath(), o.rawQuery(), o.headers(), untouchable, keys, o.signedAt()).error().code(), name);
+        }
+        // with the right secret the hash is still compared
+        assertEquals("XAmzContentSHA256Mismatch", new ClientRequest(c.method(), c.rawPath(), "", c.headers(), tampered).verify().error().code());
+        assertNull(c.verify().error());
     }
 
     /** Elastic Cloud's proxy replaces Host with the node's address and passes the original on. */
