@@ -16,6 +16,7 @@ final class S3Service {
     static final int MAX_DELAYED = 1000;
 
     final AccessKeys accessKeys = new AccessKeys();
+    final TrustedProxies trustedProxies = new TrustedProxies();
     final S3Indexer indexer;
     final Multipart multipart;
     private final ThreadPool threadPool;
@@ -34,6 +35,8 @@ final class S3Service {
         this.threadPool = threadPool;
         this.nodeName = settings.get("node.name");
         accessKeys.set(S3HttpSettings.ACCESS_KEYS.get(settings));
+        accessKeys.setScopes(S3HttpSettings.ACCESS_KEY_BUCKETS.get(settings));
+        trustedProxies.set(S3HttpSettings.TRUSTED_PROXIES.get(settings));
         setBuckets(S3HttpSettings.BUCKETS.get(settings));
         this.retryDelay = S3HttpSettings.RETRY_DELAY.get(settings);
     }
@@ -73,6 +76,18 @@ final class S3Service {
     boolean bucketAllowed(String bucket) {
         Set<String> b = buckets;
         return b.isEmpty() || b.contains(bucket);
+    }
+
+    /**
+     * Why {@code key} may not use {@code bucket}, or null. Only asked once the signature is verified, so the
+     * answer tells nothing to someone without the secret. A key limited to other buckets is denied whether the
+     * bucket exists or not: it does not learn which do.
+     */
+    S3Error refusal(AccessKeys.Key key, String bucket) {
+        if (accessKeys.bucketAllowed(key, bucket) == false) {
+            return new S3Error(403, "AccessDenied", "Access Denied");
+        }
+        return bucketAllowed(bucket) ? null : new S3Error(404, "NoSuchBucket", "The specified bucket does not exist");
     }
 
     /** Decoding, the (blocking) bulk calls and multipart bookkeeping run here, never on a network thread. */

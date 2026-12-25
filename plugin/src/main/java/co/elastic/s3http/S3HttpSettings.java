@@ -75,6 +75,27 @@ public final class S3HttpSettings {
     );
 
     /**
+     * Limits an access key to some buckets: "ACCESS_KEY_ID=bucket[|bucket...]", where a bucket may hold "*"
+     * wildcards. A key with no entry may write to every bucket in s3.buckets, as before. Keyed by the access key
+     * id, so it holds no secret and is not filtered.
+     */
+    public static final Setting<List<String>> ACCESS_KEY_BUCKETS = Setting.stringListSetting(
+        NS + ".access_key_buckets",
+        Property.NodeScope,
+        Property.Dynamic
+    );
+
+    /**
+     * Proxies whose X-Forwarded-For is believed, as IP addresses or CIDR blocks; empty (the default) ignores the
+     * header, and the address recorded is the connection's own.
+     */
+    public static final Setting<List<String>> TRUSTED_PROXIES = Setting.stringListSetting(
+        NS + ".trusted_proxies",
+        Property.NodeScope,
+        Property.Dynamic
+    );
+
+    /**
      * How long a retryable failure (503 SlowDown, 500) or a wrong signature for a known access key is held
      * before it is answered. Some senders re-upload at once, with no backoff of their own, so without this a
      * busy cluster gets hammered. Other refusals (no signature, an unknown key) are answered at once: a held
@@ -131,6 +152,6 @@ public final class S3HttpSettings {
     );
 
     public static List<Setting<?>> all() {
-        return List.of(TARGET, METADATA, TEMPLATES_ENABLED, ACCESS_KEYS, BUCKETS, RETRY_DELAY, MULTIPART_EXPIRY, API_KEY);
+        return List.of(TARGET, METADATA, TEMPLATES_ENABLED, ACCESS_KEYS, ACCESS_KEY_BUCKETS, BUCKETS, TRUSTED_PROXIES, RETRY_DELAY, MULTIPART_EXPIRY, API_KEY);
     }
 }

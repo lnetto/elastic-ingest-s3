@@ -90,6 +90,15 @@ leaving it out. `s3.buckets` is optional. The secrets are hidden from the settin
 cluster state: on every master-eligible node's disk, and in any snapshot that includes the global state. Treat
 both like the secrets themselves.
 
+To limit a key to some buckets, list it in `s3.access_key_buckets` by its id; `*` is a wildcard:
+
+```
+PUT _cluster/settings
+{"persistent":{"s3.access_key_buckets":["AKIA0123456789ABCDEF=logs|app-*"]}}
+```
+
+A key with no entry may write to every bucket in `s3.buckets`. Anywhere else a limited key gets `403 AccessDenied`.
+
 **4. Point your senders at it**, path-style, with a read timeout of a few minutes (the answer comes once every
 line is indexed):
 
@@ -133,6 +142,7 @@ FROM logs-* | WHERE event.module == "s3"
 | 406 `Not Acceptable` | the client sent `Content-Type: text/plain` (AWS CLI with a `.txt` file): add `--no-guess-mime-type` |
 | 403 `RequestTimeTooSkewed` | the sender's clock is more than 15 minutes off |
 | 404 `NoSuchBucket` | bucket not in `s3.buckets` |
+| 403 `AccessDenied` | the access key is limited to other buckets by `s3.access_key_buckets` (or the request is not signed) |
 | 503 `SlowDown` | Elasticsearch is busy, too many parts are arriving at once, or the API key can't write the target; the client retries |
 | 400 `EntityTooLarge` | a multipart part over 64 MiB: lower the client's part size |
 | 400 `MalformedXML` | a `CompleteMultipartUpload` that isn't a list of at most 10,000 closed `<Part>`s, each with a `<PartNumber>` |
@@ -200,7 +210,9 @@ An object that can't be read (corrupt, a line over 16 MiB, past 50 million lines
 | setting | default | |
 |---|---|---|
 | `s3.access_keys` | — | `[name=]ACCESS_KEY_ID:SECRET`; never shown by `GET`, but stored in the cluster state |
+| `s3.access_key_buckets` | — | `ACCESS_KEY_ID=bucket[|bucket...]`, `*` as a wildcard: the only buckets that key may write to; a key not listed is not limited |
 | `s3.buckets` | any | accepted bucket names |
+| `s3.trusted_proxies` | — | IP addresses or CIDR blocks of the proxies whose `X-Forwarded-For` is believed; empty: the header is ignored |
 | `s3.target` | `logs-s3.generic-default` | data stream; `{bucket}` and `{<key partition>}` placeholders |
 | `s3.templates.enabled` | `true` | `false`: manage the `logs-s3.*-*` template yourself |
 | `s3.metadata` | `full` | `minimal`: only `s3.bucket`, `.key`, `.line`, `.access_key_name`, `agent.*`, `event.module`; 25–38% faster |
@@ -209,6 +221,34 @@ An object that can't be read (corrupt, a line over 16 MiB, past 50 million lines
 | `s3.api_key` | — | keystore; the identity lines are written with |
 
 All but the keystore entry are cluster settings: change one at any time, no restart.
+
+## Security
+
+* **Who can upload.** Every request must carry a valid SigV4 signature from a key in `s3.access_keys`; nothing
+  else of Elasticsearch is opened by the anonymous settings (see *Set up* 1), but allow only your senders' addresses.
+* **Where a key can write.** `s3.buckets` names the buckets that exist, and `s3.access_key_buckets` limits a key
+  to some of them. The limit is checked once the signature is verified, on every operation (`PutObject` and each
+  step of a multipart upload), and a limited key gets `403 AccessDenied` for any other bucket, listed in
+  `s3.buckets` or not. With a `{bucket}` or partition placeholder in `s3.target`, the bucket and key choose the
+  data stream: give each sender its own key and buckets.
+* **Where the secrets are.** `s3.access_keys` holds the secrets themselves (SigV4 needs them), so it is the one
+  setting the settings APIs never return (`GET _cluster/settings`, `GET _nodes/settings`): keep your own record
+  of what you set, a `PUT` replaces the whole list. It is still in the cluster state, on disk and in snapshots
+  of the global state. `s3.access_key_buckets` and `s3.trusted_proxies` hold no secret and can be read back;
+  no error message quotes an entry of any of them. `s3.api_key` lives in the keystore.
+* **Whose address is recorded.** `s3.request.remote_address` is the address the connection came from.
+  `X-Forwarded-For` is only believed when that address is in `s3.trusted_proxies`: then the right-most entry of
+  the header that is not itself a trusted proxy is recorded, the one your outermost proxy saw. Anything a client
+  writes into the header itself is never recorded.
+
+### Upgrading from 0.7.3
+
+* `X-Forwarded-For` is now ignored unless `s3.trusted_proxies` is set. Until 0.7.3 its last entry was recorded
+  as `s3.request.remote_address`, whoever sent it. Behind a proxy or load balancer (Elastic Cloud included) the
+  field now holds the proxy's address until you list the proxy:
+  `PUT _cluster/settings {"persistent":{"s3.trusted_proxies":["10.0.0.0/8"]}}`, with the addresses your proxies
+  connect from (the ones `s3.request.remote_address` shows after the upgrade). Nothing else depends on the header.
+* `s3.access_key_buckets` is new and empty: existing keys keep writing to every bucket in `s3.buckets`.
 
 ## Performance
 

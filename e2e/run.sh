@@ -76,9 +76,9 @@ client() {  # client <service> <args...>: run an S3 client container next to es;
   compose --progress quiet run --rm -T "$@" 2>&1
 }
 aws_cli() { client aws "$@"; }
-s3put() {  # s3put <access key> <secret> <file> <bucket/key>: a curl --aws-sigv4 PutObject; prints the HTTP status
+s3put() {  # s3put <access key> <secret> <file> <bucket/key> [<curl args>...]: a curl --aws-sigv4 PutObject; prints the HTTP status
   curl -s -o "$WORK/s3put.body" -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:s3" --user "$1:$2" \
-    -H "x-amz-content-sha256: $(sha256sum "$3" | cut -d' ' -f1)" -T "$3" "$ES_URL/$4"
+    -H "x-amz-content-sha256: $(sha256sum "$3" | cut -d' ' -f1)" "${@:5}" -T "$3" "$ES_URL/$4"
 }
 md5() { md5sum "$1" | cut -c1-32; }
 mp_etag() {  # mp_etag <file> <part size>: S3's multipart ETag, md5 of the parts' md5s, -<parts>
@@ -150,6 +150,8 @@ test_version() {
     '{persistent: {"s3.access_keys": [$a, $b], "s3.buckets": ["logs", "metrics"]}}')" | jq -r '.acknowledged // .')"
   r=$(es GET '/_cluster/settings?include_defaults=false&flat_settings=true')
   check "GET _cluster/settings never shows the secrets" "0" "$(grep -cF -e "$S3_SK" -e "$S3_SK2" <<<"$r" || true)"
+  check "GET _nodes/settings never shows the secrets" "0" "$(es GET '/_nodes/settings?flat_settings=true' | grep -cF -e "$S3_SK" -e "$S3_SK2" || true)"
+  check "GET _cluster/state/metadata never shows the secrets" "0" "$(es GET '/_cluster/state/metadata?flat_settings=true' | grep -cF -e "$S3_SK" -e "$S3_SK2" || true)"
   check "s3.buckets readable" '["logs","metrics"]' "$(jq -c '.persistent["s3.buckets"]' <<<"$r")"
 
   # --- scripts/test-s3.sh, unchanged (curl --aws-sigv4) ---
@@ -322,6 +324,42 @@ JAVA
   check "curl, bucket not in s3.buckets: NoSuchBucket" "~<Code>NoSuchBucket</Code>" "$(cat "$WORK/s3put.body")"
   check "unknown bucket: 0 documents" "0" "$(count "$STREAMS" "$(key_q cli/x.ndjson)")"
   check "unsigned PUT refused" "~^4" "$(curl -s -o /dev/null -w '%{http_code}' -T "$E2E_DATA/small.ndjson" "$ES_URL/logs/cli/unsigned.ndjson")"
+
+  # --- s3.access_key_buckets: the second key limited to the bucket metrics ---
+  check "set s3.access_key_buckets" "true" "$(setting s3.access_key_buckets "[\"$S3_AK2=metrics\"]")"
+  check "s3.access_key_buckets readable" "[\"$S3_AK2=metrics\"]" \
+    "$(es GET '/_cluster/settings?flat_settings=true' | jq -c '.persistent["s3.access_key_buckets"]')"
+  check "limited key, another bucket: 403" "403" "$(s3put "$S3_AK2" "$S3_SK2" "$E2E_DATA/part.ndjson" logs/cli/scoped-denied.ndjson)"
+  check "limited key, another bucket: AccessDenied" "~<Code>AccessDenied</Code>" "$(cat "$WORK/s3put.body")"
+  check "limited key, a bucket not in s3.buckets: 403 too" "403" "$(s3put "$S3_AK2" "$S3_SK2" "$E2E_DATA/part.ndjson" other/cli/scoped-denied.ndjson)"
+  r=$(client -e AWS_ACCESS_KEY_ID="$S3_AK2" -e AWS_SECRET_ACCESS_KEY="$S3_SK2" aws s3api create-multipart-upload --bucket logs --key cli/scoped-denied.ndjson); rc=$?
+  check "limited key, create-multipart-upload in another bucket: AccessDenied" "~AccessDenied" "$rc $r"
+  # without the secret the answer is the same as for any key: the limit is no hint about a key
+  s3put "$S3_AK2" wrong-secret "$E2E_DATA/part.ndjson" logs/cli/scoped-denied.ndjson >/dev/null
+  check "limited key, wrong secret, another bucket: SignatureDoesNotMatch" "~<Code>SignatureDoesNotMatch</Code>" "$(cat "$WORK/s3put.body")"
+  check "limited key, another bucket: 0 documents" "0" "$(count "$STREAMS" "$(key_q cli/scoped-denied.ndjson)")"
+  check "limited key, its own bucket: 200" "200" "$(s3put "$S3_AK2" "$S3_SK2" "$E2E_DATA/part.ndjson" metrics/scoped/own.ndjson)"
+  check "limited key, its own bucket: 2 documents" "2" "$(key_count 2 scoped/own.ndjson)"
+  check "a key that is not limited: still 200" "200" "$(s3put "$S3_AK" "$S3_SK" "$E2E_DATA/part.ndjson" logs/cli/unscoped.ndjson)"
+  check "reset s3.access_key_buckets" "true" "$(setting s3.access_key_buckets null)"
+  check "limit lifted: 200" "200" "$(s3put "$S3_AK2" "$S3_SK2" "$E2E_DATA/part.ndjson" logs/cli/scope-lifted.ndjson)"
+
+  # --- X-Forwarded-For: ignored unless the connection comes from s3.trusted_proxies ---
+  check "X-Forwarded-For, no trusted proxies: 200" "200" \
+    "$(s3put "$S3_AK" "$S3_SK" "$E2E_DATA/part.ndjson" logs/cli/xff-default.ndjson -H 'X-Forwarded-For: 203.0.113.9')"
+  check "X-Forwarded-For, no trusted proxies: 2 documents" "2" "$(key_count 2 cli/xff-default.ndjson)"
+  local peer; peer=$(docs cli/xff-default.ndjson | jq -r '.[0].s3.request.remote_address')
+  check "X-Forwarded-For ignored by default: remote_address is the connection's" "~^[0-9a-fA-F.:]+$" "$( [ "$peer" = 203.0.113.9 ] && echo "the header's" || echo "$peer")"
+  check "set s3.trusted_proxies to that address" "true" "$(setting s3.trusted_proxies "[\"$peer\"]")"
+  check "X-Forwarded-For from a trusted proxy: 200" "200" \
+    "$(s3put "$S3_AK" "$S3_SK" "$E2E_DATA/part.ndjson" logs/cli/xff-trusted.ndjson -H 'X-Forwarded-For: 198.51.100.7, 203.0.113.9')"
+  check "X-Forwarded-For from a trusted proxy: 2 documents" "2" "$(key_count 2 cli/xff-trusted.ndjson)"
+  check "X-Forwarded-For from a trusted proxy: its last entry" "203.0.113.9" "$(docs cli/xff-trusted.ndjson | jq -r '.[0].s3.request.remote_address')"
+  check "malformed X-Forwarded-For from a trusted proxy: 200" "200" \
+    "$(s3put "$S3_AK" "$S3_SK" "$E2E_DATA/part.ndjson" logs/cli/xff-malformed.ndjson -H 'X-Forwarded-For: not-an-address')"
+  check "malformed X-Forwarded-For: 2 documents" "2" "$(key_count 2 cli/xff-malformed.ndjson)"
+  check "malformed X-Forwarded-For: the connection's address" "$peer" "$(docs cli/xff-malformed.ndjson | jq -r '.[0].s3.request.remote_address')"
+  check "reset s3.trusted_proxies" "true" "$(setting s3.trusted_proxies null)"
 
   # --- partitions and s3.target ---
   check "set s3.target logs-s3.{service}-default" "true" "$(setting s3.target '"logs-s3.{service}-default"')"

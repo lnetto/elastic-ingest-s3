@@ -14,6 +14,7 @@ import org.elasticsearch.rest.RestResponse;
 import org.elasticsearch.rest.RestStatus;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -119,7 +120,7 @@ final class S3RestHandler implements RestHandler {
         // is fatal. Retained here because the work outlives this call; released once it is done.
         ReleasableBytesReference body = request.hasContent() ? request.content().retain() : ReleasableBytesReference.wrap(BytesArray.EMPTY);
         String method = request.method().name();
-        String remote = remote(request);
+        String remote = remote(svc, request);
         long received = System.currentTimeMillis();
         try {
             // hashing, checksums and decoding take time per byte: never on a network thread
@@ -157,8 +158,10 @@ final class S3RestHandler implements RestHandler {
         for (String s : rawPath.substring(1).split("/")) {
             segments.add(URLDecoder.decode(s.replace("+", "%2B"), StandardCharsets.UTF_8));
         }
-        if (svc.bucketAllowed(segments.get(0)) == false) {
-            send(channel, new S3Error(404, "NoSuchBucket", "The specified bucket does not exist"), rawPath, requestId);
+        // every operation names a bucket, and none gets past this
+        S3Error refused = svc.refusal(auth.key(), segments.get(0));
+        if (refused != null) {
+            send(channel, refused, rawPath, requestId);
             return;
         }
         ObjectKey key = ObjectKey.parse(segments);
@@ -343,17 +346,13 @@ final class S3RestHandler implements RestHandler {
     }
 
     /**
-     * Client address; behind the Elastic Cloud proxy that is X-Forwarded-For. Its last entry, the one the proxy
-     * added: the client can put anything in the ones before.
+     * Client address: the connection's own, or behind a proxy listed in s3.trusted_proxies the one its
+     * X-Forwarded-For names ({@link TrustedProxies#client}).
      */
-    private static String remote(RestRequest request) {
-        String xff = request.header("X-Forwarded-For");
-        if (xff != null && xff.isBlank() == false) {
-            return xff.substring(xff.lastIndexOf(',') + 1).trim();
-        }
-        if (request.getHttpChannel() != null && request.getHttpChannel().getRemoteAddress() instanceof InetSocketAddress a) {
-            return a.getAddress().getHostAddress();
-        }
-        return null;
+    private static String remote(S3Service svc, RestRequest request) {
+        InetAddress peer = request.getHttpChannel() != null && request.getHttpChannel().getRemoteAddress() instanceof InetSocketAddress a
+            ? a.getAddress()
+            : null;
+        return svc.trustedProxies.client(peer, request.header("X-Forwarded-For"));
     }
 }
