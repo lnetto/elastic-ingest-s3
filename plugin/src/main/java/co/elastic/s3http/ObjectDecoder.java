@@ -78,8 +78,11 @@ final class ObjectDecoder {
     static final int MAX_LINE_BYTES = 16 << 20;
     /** Most records one object may hold: past it the object is a decode error, not hours of indexing. */
     static final int MAX_RECORDS = 50_000_000;
-    /** Largest decompressed object: 1 GiB, or 100 times what was uploaded (an uncompressed object is never cut). */
-    static final long MIN_DECOMPRESSED_CAP = 1L << 30;
+    /**
+     * Largest decompressed object: 100 times what was uploaded (an uncompressed object is never cut), and 64 MiB
+     * whatever its size, so that a few KB cannot become a gigabyte of lines to index.
+     */
+    static final long MIN_DECOMPRESSED_CAP = 64L << 20;
     static final int MAX_RATIO = 100;
 
     /**

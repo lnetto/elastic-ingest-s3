@@ -164,6 +164,11 @@ final class S3RestHandler implements RestHandler {
         ObjectKey key = ObjectKey.parse(segments);
         BytesReference payload = auth.payload();
         String etag = null;
+        S3Error tooLarge = op == Op.UPLOAD_PART ? Multipart.partTooLarge(payload.length()) : null;
+        if (tooLarge != null) {
+            send(channel, tooLarge, rawPath, requestId);
+            return;
+        }
         if (op == Op.PUT_OBJECT || op == Op.UPLOAD_PART) {
             byte[] md5 = SigV4.digest("MD5", payload);
             S3Error bad = Checksums.verify(headers, auth.trailers(), payload, md5);
@@ -200,7 +205,16 @@ final class S3RestHandler implements RestHandler {
                     send(channel, e, rawPath, requestId);
                     return;
                 }
-                svc.multipart.putPart(id, part, payload, etag);
+                // storing copies the part onto the heap: only so many bytes of parts at once, the rest retry
+                if (svc.multipart.storing.tryAcquire(payload.length()) == false) {
+                    failLater(svc, channel, new S3Error(503, "SlowDown", "Please reduce your request rate."), rawPath, requestId);
+                    return;
+                }
+                try {
+                    svc.multipart.putPart(id, part, payload, etag);
+                } finally {
+                    svc.multipart.storing.release(payload.length());
+                }
                 sendXml(channel, requestId, "", Map.of("ETag", "\"" + etag + "\""));
             }
             case COMPLETE_UPLOAD -> complete(svc, channel, rawPath, requestId, key, query.get("uploadId"), payload,
@@ -313,10 +327,13 @@ final class S3RestHandler implements RestHandler {
      * Answers after s3.retry_delay: a sender told to retry (503, 500) or holding a wrong secret for a known
      * key may retry at once, with no backoff of its own (hundreds of attempts a second), so answering late is the
      * only backoff it gets. The wait is a scheduled task; no thread is held. Only these: an answer held back
-     * keeps the request's body in memory meanwhile, so requests anyone could send are answered at once.
+     * keeps the request's body in memory meanwhile, so requests anyone could send are answered at once. The
+     * plugin's own reference to the body is released when the handler returns, and the task holds none, but
+     * Elasticsearch keeps the body until the channel answers: so only so many answers, and bytes, are held back
+     * at a time ({@link S3Service#afterRetryDelay}), and past that the answer goes out at once.
      */
     private static void failLater(S3Service svc, RestChannel channel, S3Error e, String resource, String requestId) {
-        svc.afterRetryDelay(() -> send(channel, e, resource, requestId));
+        svc.afterRetryDelay(channel.request().contentLength(), () -> send(channel, e, resource, requestId));
     }
 
     private static void send(RestChannel channel, S3Error e, String resource, String requestId) {

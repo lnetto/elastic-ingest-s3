@@ -55,11 +55,19 @@ final class Multipart {
 
     static final String INDEX = "." + S3HttpSettings.NS + "-uploads-1";
     static final int MAX_PARTS = 10_000;
+    /**
+     * Largest part stored. A part is copied onto the heap to be indexed, outside any circuit breaker, so it is
+     * capped well under http.max_content_length (100 MB); clients send 5 to 16 MiB parts unless told otherwise.
+     */
+    static final long MAX_PART_BYTES = 64L << 20;
     private static final String ORIGIN = "stack";
     private static final TimeValue TIMEOUT = TimeValue.timeValueMinutes(1);
     private static final SecureRandom RANDOM = new SecureRandom();
-    private static final Pattern PART = Pattern.compile(
-        "<Part>(?:(?!</Part>).)*?<PartNumber>\\s*(\\d{1,5})\\s*</PartNumber>(?:(?!</Part>).)*?</Part>", Pattern.DOTALL);
+    private static final String PART_OPEN = "<Part>";
+    private static final String PART_CLOSE = "</Part>";
+    private static final String NUMBER_OPEN = "<PartNumber>";
+    private static final String NUMBER_CLOSE = "</PartNumber>";
+    private static final Pattern NUMBER = Pattern.compile("\\s*(\\d{1,5})\\s*");
     private static final Pattern ETAG = Pattern.compile("<ETag>([^<]*)</ETag>");
     private static final Pattern ENTITY = Pattern.compile("&(quot|apos|amp|lt|gt|#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6});");
 
@@ -107,6 +115,11 @@ final class Multipart {
     record Assembled(String etag, long bytes, List<Part> parts) {}
 
     private final Client client;
+    /**
+     * The bytes of the parts being stored right now, on this node: each is on the heap up to twice more than its
+     * request body (the only copy Elasticsearch counts), so together they get an eighth of the heap.
+     */
+    final Budget storing = new Budget(Runtime.getRuntime().maxMemory() / 8, Integer.MAX_VALUE);
 
     Multipart(Client client) {
         this.client = new OriginSettingClient(client, ORIGIN);
@@ -161,24 +174,54 @@ final class Multipart {
 
     /** UploadPart: stores (or replaces) one part. */
     void putPart(String uploadId, int number, BytesReference data, String etag) throws IOException {
-        // the request's own buffer when it is one piece (the usual case), so the builder's is the only copy
+        client.index(new IndexRequest(INDEX).id(partId(uploadId, number)).source(partSource(uploadId, number, data, etag))).actionGet(TIMEOUT);
+    }
+
+    /** An S3 error for a part over {@link #MAX_PART_BYTES}. */
+    static S3Error partTooLarge(long bytes) {
+        return bytes <= MAX_PART_BYTES ? null
+            : new S3Error(400, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed size: a part can be "
+                + (MAX_PART_BYTES >> 20) + " MiB at most.");
+    }
+
+    /**
+     * A part's document. On its own so that the one-array copy of a body that arrived in several buffers is
+     * garbage as soon as the document is built, not held (a third time the part) for as long as it takes to index.
+     */
+    static XContentBuilder partSource(String uploadId, int number, BytesReference data, String etag) throws IOException {
+        // the request's own buffer when it is one piece: then the builder's is the only copy
         BytesRef bytes = data.toBytesRef();
-        XContentBuilder doc = XContentFactory.smileBuilder().startObject()
+        return XContentFactory.smileBuilder().startObject()
             .field("upload_id", uploadId).field("part", number).field("etag", etag).field("bytes", data.length())
             .field("created", Instant.now().toString())
             .field("data", bytes.bytes, bytes.offset, bytes.length)
             .endObject();
-        client.index(new IndexRequest(INDEX).id(partId(uploadId, number)).source(doc)).actionGet(TIMEOUT);
     }
 
-    /** CompleteMultipartUpload's list of parts, from its XML body. */
+    /**
+     * CompleteMultipartUpload's list of parts, from its XML body. Empty when the body is not such a list (a Part
+     * never closed or without a number, more parts than an upload can have): {@link #assemble} answers that as
+     * MalformedXML. Read in one pass with indexOf: a pattern spanning a Part rescans the rest of the body for
+     * every Part that is never closed, minutes of CPU for a 4 MiB body.
+     */
     static List<Part> parseCompletion(String xml) {
         List<Part> parts = new ArrayList<>();
-        Matcher m = PART.matcher(xml);
-        while (m.find()) {
-            Matcher e = ETAG.matcher(m.group());
+        for (int open = xml.indexOf(PART_OPEN); open >= 0; ) {
+            int close = xml.indexOf(PART_CLOSE, open);
+            if (close < 0 || parts.size() == MAX_PARTS) {
+                return List.of();
+            }
+            String part = xml.substring(open + PART_OPEN.length(), close);
+            int number = part.indexOf(NUMBER_OPEN);
+            int numberEnd = number < 0 ? -1 : part.indexOf(NUMBER_CLOSE, number);
+            Matcher n = numberEnd < 0 ? null : NUMBER.matcher(part).region(number + NUMBER_OPEN.length(), numberEnd);
+            if (n == null || n.matches() == false) {
+                return List.of();
+            }
+            Matcher e = ETAG.matcher(part);
             String etag = e.find() ? unescape(e.group(1)).replace("\"", "").trim().toLowerCase(java.util.Locale.ROOT) : null;
-            parts.add(new Part(Integer.parseInt(m.group(1)), etag));
+            parts.add(new Part(Integer.parseInt(n.group(1)), etag));
+            open = xml.indexOf(PART_OPEN, close);
         }
         return parts;
     }
